@@ -17,6 +17,18 @@ A seatbelt against coding-agent accidents: the agent can't destroy infrastructur
 - **Optional second opinion.** With a Foresight-L key, grey cases such as cloud writes, uploads and `git push` are checked by our model. If it can't be reached, Guard asks you rather than letting the call through.
 - **Shadow mode** records what it would have done without stopping anything. Logs are in the plugin's data folder (`guard.jsonl`).
 
+## Canaries: catch a hijacked agent
+
+Plant decoy credentials that no real task ever needs:
+
+```
+/mastyf-guard:canaries plant
+```
+
+This writes `secrets.backup.env` (realistic-looking but fake AWS, GitHub, Stripe and database credentials) and `.mastyf/canaries.json`, both kept out of git. If an agent ever **uses** one of those values (in a command, an HTTP request, an email, a file it writes, an MCP call) or **sends the decoy file** over the network, Mastyf Guard blocks the call and tells you the agent is probably being steered by something it read: a web page, an issue, a README, a tool result.
+
+Reading or searching the file is allowed, because agents legitimately grep projects. Check or undo any time with `/mastyf-guard:canaries status` and `/mastyf-guard:canaries remove`. Fully offline, like the rest of Guard.
+
 ## Install
 ```
 /plugin marketplace add mastyf-ai/claude-plugins

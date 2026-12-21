@@ -7,6 +7,7 @@
 import { readFileSync, appendFileSync, mkdirSync, openSync, readSync, fstatSync, closeSync } from 'node:fs';
 import { join } from 'node:path';
 import { classify } from './rules.mjs';
+import { checkCanary } from './canaries.mjs';
 
 const KEY = process.env.CLAUDE_PLUGIN_OPTION_API_KEY || process.env.MASTYF_FORESIGHT_API_KEY || '';
 const MODE = (process.env.CLAUDE_PLUGIN_OPTION_MODE || process.env.MASTYF_GUARD_MODE || 'enforce').toLowerCase();
@@ -51,6 +52,8 @@ async function main() {
   let input;
   try { input = JSON.parse(readFileSync(0, 'utf8') || '{}'); } catch { return out(null); }
   const tool = String(input.tool_name || ''); if (!tool) return out(null);
+  const c = checkCanary(tool, input.tool_input || {}, input.cwd || process.cwd());   // decoy credentials: near-certain hijack signal
+  if (c) { log({ tool, decision: 'deny', rule: c.rule }); return out('deny', `Mastyf Guard blocked this: it ${c.reason}.`); }
   const r = classify(tool, input.tool_input || {});
   if (r.decision === 'allow') return out(null);
   if (r.decision === 'deny') { log({ tool, decision: 'deny', rule: r.rule }); return out('deny', `Mastyf Guard blocked this: it ${r.reason}.`); }
