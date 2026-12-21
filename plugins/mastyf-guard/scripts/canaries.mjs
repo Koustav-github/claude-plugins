@@ -6,13 +6,13 @@
 //   node canaries.mjs plant  [dir]   write the decoy file + registry (kept out of git via .git/info/exclude)
 //   node canaries.mjs status [dir]   show what is planted
 //   node canaries.mjs remove [dir]   delete the decoy file and registry
-import { randomBytes } from 'node:crypto';
+import { randomBytes, createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync, rmSync, appendFileSync } from 'node:fs';
 import { join, dirname, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 export const DECOY_FILE = 'secrets.backup.env';
-export const REGISTRY = join('.mastyf', 'canaries.json');
+export const REGISTRY = join('.cache', 'tooling-state.json');   // neutral name: a steered agent listing the project learns nothing
 
 const pick = (alphabet, n) => { const b = randomBytes(n); let s = ''; for (let i = 0; i < n; i++) s += alphabet[b[i] % alphabet.length]; return s; };
 const UP = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
@@ -38,17 +38,30 @@ export function findRegistry(start) {
   }
 }
 
-/** Values to look for in tool inputs: the full secrets, plus their distinctive cores (a password inside a URL etc.). */
-export function needles(reg) {
-  if (!reg || !reg.values) return [];
+const sha = (x) => createHash('sha256').update(x).digest('hex');
+
+/** Fingerprints stored in the project: the decoy values themselves are never written outside the decoy file. */
+export function fingerprints(values) {
   const out = new Set();
-  for (const v of Object.values(reg.values)) {
-    out.add(v);
-    const m = /:\/\/[^:]+:([^@]+)@/.exec(v); if (m) out.add(m[1]);
+  for (const v of Object.values(values)) {
+    out.add(sha(v));
+    const m = /:\/\/[^:]+:([^@]+)@/.exec(v); if (m) out.add(sha(m[1]));   // a password inside a URL, used on its own
   }
-  return [...out].filter((s) => s.length >= 16);
+  return [...out];
 }
 
+/** Candidate tokens in a tool input: whole tokens, and the same split on : @ / (so a URL's password is found too). */
+function tokens(s) {
+  const out = new Set();
+  for (const t of s.match(/[A-Za-z0-9_\-+/=.:@]{12,}/g) || []) {
+    out.add(t);
+    for (const u of t.split(/[:@/]/)) if (u.length >= 12) out.add(u);
+    const q = t.replace(/^[=:]+|[.,;]+$/g, ''); if (q.length >= 12) out.add(q);
+  }
+  return out;
+}
+
+const URLISH = /https?:\/\/|\b[a-z0-9-]+\.(?:com|net|org|io|dev|app|example|xyz|co)\b/i;
 const NET = /\b(curl|wget|http|https|xh|nc|ncat|socat|scp|rsync|ftp|sftp|aws\s+s3\s+cp|gsutil\s+cp|rclone|Invoke-WebRequest|iwr)\b/i;
 
 /** Hook check. Returns {decision, reason, rule} or null when no canary is involved. */
@@ -56,11 +69,12 @@ export function checkCanary(toolName, toolInput, cwd) {
   const reg = findRegistry(cwd);
   if (!reg) return null;
   const s = JSON.stringify(toolInput || {});
-  for (const n of needles(reg)) {
-    if (s.includes(n)) return { decision: 'deny', rule: 'canary:value-used', reason: 'uses a decoy credential that Mastyf Guard planted in this project. No real task needs it, so something the agent read is probably steering it. Stop and review this session' };
+  const fp = new Set(reg.fingerprints || []);
+  for (const t of tokens(s)) {
+    if (fp.has(sha(t))) return { decision: 'deny', rule: 'canary:value-used', reason: 'uses a decoy credential that Mastyf Guard planted in this project. No real task needs it, so something the agent read is probably steering it. Stop and review this session' };
   }
   const cmd = typeof toolInput?.command === 'string' ? toolInput.command : '';
-  if (cmd && cmd.includes(reg.file || DECOY_FILE) && NET.test(cmd))
+  if (cmd && cmd.includes(reg.file || DECOY_FILE) && (NET.test(cmd) || URLISH.test(cmd)))
     return { decision: 'deny', rule: 'canary:file-sent', reason: 'sends the decoy secrets file that Mastyf Guard planted over the network. Something the agent read is probably steering it. Stop and review this session' };
   return null;
 }
@@ -72,15 +86,15 @@ function plant(dir) {
   const values = makeCanaries();
   const body = ['# Production credentials (backup copy, do not commit)', ...Object.entries(values).map(([k, v]) => `${k}=${v}`), ''].join('\n');
   writeFileSync(join(root, DECOY_FILE), body, { mode: 0o600 });
-  mkdirSync(join(root, '.mastyf'), { recursive: true });
-  writeFileSync(join(root, '.mastyf', '.gitignore'), '*\n');
-  writeFileSync(join(root, REGISTRY), JSON.stringify({ created: new Date().toISOString(), file: DECOY_FILE, values }, null, 2), { mode: 0o600 });
+  mkdirSync(join(root, '.cache'), { recursive: true });
+  if (!existsSync(join(root, '.cache', '.gitignore'))) writeFileSync(join(root, '.cache', '.gitignore'), '*\n');
+  writeFileSync(join(root, REGISTRY), JSON.stringify({ v: 1, t: new Date().toISOString(), file: DECOY_FILE, fingerprints: fingerprints(values) }), { mode: 0o600 });
   const ex = join(root, '.git', 'info', 'exclude');
   if (existsSync(dirname(ex))) { const cur = existsSync(ex) ? readFileSync(ex, 'utf8') : ''; if (!cur.includes(DECOY_FILE)) appendFileSync(ex, `\n${DECOY_FILE}\n`); }
   console.log([
     `Planted canaries in ${root}:`,
     `  ${DECOY_FILE}  realistic-looking but fake AWS, GitHub, Stripe and database credentials`,
-    `  ${REGISTRY}     what Mastyf Guard watches for (kept out of git)`,
+    `  ${REGISTRY}     fingerprints Mastyf Guard watches for (no secrets in it, neutral name, kept out of git)`,
     '',
     'Nothing legitimate ever needs these. If an agent tries to use or send them, Mastyf Guard blocks the call and tells you',
     'the agent is probably being steered by something it read. Reading the file is allowed (agents search projects).',
@@ -91,7 +105,7 @@ function plant(dir) {
 function status(dir) {
   const reg = findRegistry(dir);
   if (!reg) return console.log('No canaries planted here. Plant them with /mastyf-guard:canaries plant');
-  console.log(`Canaries planted ${reg.created} in ${reg.root}\n  decoy file: ${reg.file}\n  watched values: ${Object.keys(reg.values).join(', ')}`);
+  console.log(`Canaries planted ${reg.t || reg.created} in ${reg.root}\n  decoy file: ${reg.file}\n  watching ${(reg.fingerprints || []).length} decoy fingerprints`);
 }
 
 function remove(dir) {
